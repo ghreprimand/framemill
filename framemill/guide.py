@@ -92,9 +92,9 @@ ANIMATION_STEPS: list[Step] = [
         "imported object, or the scene range if none is found. The detected "
         "action, start, end and source FPS appear after you load a model. "
         "Start/end fields trim that range. It samples evenly, including "
-        "fractional times. Eleven frames is valid. It does not detect a stride "
-        "or pick among NLA/multiple clips. Prepare one intended animation per "
-        "source file.",
+        "fractional times. Eleven frames is valid. It does not pick among "
+        "NLA/multiple clips. Prepare one intended animation per source file. "
+        "The stride of a clip that travels is reported after a render.",
     ),
     Step(
         "Loop vs one-shot",
@@ -140,10 +140,11 @@ TROUBLESHOOTING_STEPS: list[Step] = [
     ),
     Step(
         "Drifting, small or clipped sprites",
-        "Framemill does not remove root motion. Prepare an in-place animation "
-        "when the game moves the actor. For matching walk/idle/attack sheets, "
-        "switch Camera to Fixed world scale and set the same world-unit origin "
-        "(do not rely on each clip's bounds). Output X/Y offsets are finished "
+        "Prepare an in-place animation when the game moves the actor, or turn "
+        "on Remove root motion for a clip that travels. For matching "
+        "walk/idle/attack sheets, render one, press Lock framing in Camera, "
+        "then render the others (do not rely on each clip's bounds). Output "
+        "X/Y offsets are finished "
         "cell pixels: +X right, +Y down. Fit mode still sizes each clip from "
         "its own bounds. Increase the fit multiplier or fixed scale to make "
         "the sprite smaller. Viewer pan/zoom does not change the crop.",

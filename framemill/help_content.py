@@ -158,7 +158,7 @@ ARTICLES: list[Article] = [
             ("h", "Pick an animation"),
             ("li", [
                 "Choose a motion, for example Walking, Idle, or an attack.",
-                "For anything the game moves across the ground, turn In Place on. If a clip still travels, turn on Remove root motion in Layout & timing so each frame is re-centered.",
+                "For anything the game moves across the ground, turn In Place on. If a clip still travels, turn on Remove root motion in Layout & timing so the camera follows the root's travel.",
             ]),
             ("h", "Download with the settings framemill needs"),
             ("li", [
@@ -208,15 +208,20 @@ ARTICLES: list[Article] = [
                 "So they line up in your engine, use the same framing for all of them.",
             )),
             ("li", [
-                "Switch Camera, Framing mode to Fixed world scale.",
-                "Set the same world-unit origin (usually the character root at 0, 0, 0) and the same output offsets for every sheet.",
+                "Load the walk, Render sheet, and export it.",
+                "In Camera, press Lock framing to last sheet. Framing mode switches to Fixed world scale with the walk's scale and origin filled in.",
+                "Load the idle or stairs clip, Render sheet, and export. It has the walk's size, floor line and pivot. Keep the same output offsets for every sheet.",
             ]),
+            ("p", _t(
+                "Saving a recipe after locking keeps the framing for later clips. ",
+                "You can also type a scale and origin into Fixed world scale by hand.",
+            )),
             ("p", _t(
                 "Fit mode sizes each clip to its own bounds and will shift between clips whose poses differ. ",
                 "If a walk still travels, turn on Remove root motion so Fit sizes the character, not the travel box.",
             )),
         ],
-        ("fixed world scale", "origin", "related sheets"),
+        ("fixed world scale", "origin", "related sheets", "lock framing", "pivot", "floor line"),
     ),
     Article(
         "formats-end-to-end", "File formats, end to end", "getting-started",
@@ -526,17 +531,37 @@ ARTICLES: list[Article] = [
                 "evaluated. The final endpoint is excluded to avoid repeating a loop's first pose. ",
                 "Phase wraps; reverse wraps.",
             )),
+            ("h", "Loop end frame"),
+            ("p", _t(
+                "That formula assumes the last frame of the range is a copy of the first pose, ",
+                "which is how Mixamo and most tools export a loop. If the range ends on its last ",
+                "new pose instead, one cycle is a frame longer than the range, and wrapping over ",
+                "the range would skip a frame of motion. Loop end frame set to Detect compares ",
+                "the two poses and uses end − start + 1 when they differ. Set it by hand if the ",
+                "detection is wrong for a clip.",
+            )),
             ("h", guide.ANIMATION_STEPS[3].title),
             ("p", guide.ANIMATION_STEPS[3].body),
             ("h", "Remove root motion"),
             ("p", _t(
-                "Turn on Remove root motion (re-center each frame) when the source travels ",
-                "across the ground. Fit mode then sizes the character from the largest single ",
-                "frame, not the whole-clip travel box, and the camera recenters on each frame. ",
+                "Turn on Remove root motion when the source travels across the ground. ",
+                "The camera follows the straight line the root travels over one cycle, at ",
+                "constant speed. It does not follow the limbs, so a swinging arm or leg cannot ",
+                "push the character sideways in the cell, and the floor line is the lowest point ",
+                "of the whole clip, so a lifted toe cannot bob it. Fit mode sizes the character, ",
+                "not the whole-clip travel box. ",
                 "Leave it off if the source is already in-place (for example Mixamo In Place).",
             )),
+            ("h", "Stride"),
+            ("p", _t(
+                "After a render the status line and the JSON sidecar give the stride: the ",
+                "pixels the character covers in one cycle at sprite scale 1.0. Move the sprite ",
+                "that far per cycle in your game and a planted foot stays still. An in-place ",
+                "clip has no travel to measure and reports none.",
+            )),
         ],
-        ("loop", "oneshot", "one-shot", "phase", "reverse", "playback_fps", "root motion"),
+        ("loop", "oneshot", "one-shot", "phase", "reverse", "playback_fps", "root motion",
+         "stride", "stride_px", "loop end frame", "foot sliding"),
     ),
     Article(
         "first-frame-replacement", "First-frame replacement (advanced)", "layout",
@@ -1126,7 +1151,15 @@ ARTICLES: list[Article] = [
             options="Any finite world coordinates",
             default="0, 0, 0",
             effect="The camera aims here on every clip.",
-            gotcha="Do not use per-clip bounds XY in Fixed mode. Set an explicit origin (often the root at 0,0,0).",
+            gotcha="Do not use per-clip bounds XY in Fixed mode. Set an explicit origin (often the root at 0,0,0), or use Lock framing.",
+        )
+        + _ctl(
+            "Lock framing",
+            "Copy the scale and look-at point of the last rendered sheet into Fixed world scale.",
+            options="Button; names the clip it will copy",
+            default="Disabled until something has been rendered",
+            effect="The next clips render at the same size, with the same floor line and pivot.",
+            gotcha="Copies the last sheet, or the current preview if no sheet has been rendered yet. Loading another clip does not change which sheet it copies.",
         )
         + _ctl(
             "Anchor",
@@ -1313,12 +1346,20 @@ ARTICLES: list[Article] = [
             gotcha="This is sampling order, not an in-engine playback flag. Metadata records loop_mode separately.",
         )
         + _ctl(
-            "Remove root motion (re-center each frame)",
+            "Loop end frame",
+            "What the last frame of a looping range is.",
+            options="Detect, Repeats the first pose, Last new pose",
+            default="Detect",
+            effect="Last new pose makes one cycle a frame longer than the range, so the wrap does not skip a frame.",
+            gotcha="Hidden for one-shot clips. The sidecar records what Detect chose.",
+        )
+        + _ctl(
+            "Remove root motion",
             "Keep a travelling clip framed at character size instead of the whole-clip travel box.",
             options="On or off",
             default="Off",
-            effect="Fit uses the largest single-frame extent. The camera recenters on each frame (XY from that frame, Z from the shared target).",
-            gotcha="Leave off for in-place cycles. When an idle replacement is set, idle uses the walk clip's fitted size.",
+            effect="The camera follows the root's straight-line travel at constant speed, with one floor line for the clip. The stride in pixels is reported after the render.",
+            gotcha="Leave off for in-place cycles. When an idle replacement is set, idle uses the walk clip's fitted size and floor line.",
         )
         + _ctl(
             "Choose replacement model",
@@ -1510,7 +1551,7 @@ CONTROL_KEYWORDS: tuple[str, ...] = (
     "alpha cutoff", "viewer fps", "reset to defaults", "master palette",
     "remove root motion", "custom colours", "fixed colours",
     "master palette file", "create palette", "fit basis",
-    "add to applications", "install-shortcut",
+    "add to applications", "install-shortcut", "lock framing", "loop end frame",
 )
 
 

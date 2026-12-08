@@ -21,6 +21,10 @@ _RINGS = {
 
 VALID_ANGLES = (1, 4, 8, 16)
 VALID_LOOP_MODES = ("loop", "oneshot")
+# What the last frame of a looping source range is: a repeat of the first pose
+# ("duplicate"), the last new pose before the wrap ("unique"), or decided by
+# comparing the two poses at render time ("auto").
+VALID_LOOP_ENDS = ("auto", "duplicate", "unique")
 VALID_FRAMING_MODES = ("fit", "fixed")
 VALID_FIT_BASES = ("height", "width", "contain")
 VALID_ANCHORS = ("center", "feet")
@@ -77,11 +81,19 @@ def sample_source_times(
     loop_mode: str = "loop",
     phase_offset: float = 0.0,
     reverse: bool = False,
+    end_is_unique: bool = False,
 ) -> list[float]:
     """Source times for each output frame.
 
     Loop keeps the historical wrap: ``start + (i / frames + phase) * (end - start)``,
     so the final endpoint is excluded (the usual walk-cycle case). Reverse wraps.
+
+    That wrap assumes the end frame repeats the start pose. When the range stops
+    on its last new pose instead (``end_is_unique``), one cycle is a frame
+    longer than ``end - start``; sampling over the shorter span would skip a
+    frame of motion at the wrap. The cycle is then ``end - start + 1`` frames,
+    and a time past ``end`` (only possible with more output frames than source
+    frames) holds the end pose.
 
     One-shot includes both endpoints when ``frames >= 2``, ignores phase, and
     reverses without wrapping. A single one-shot frame is the start pose, or the
@@ -103,6 +115,9 @@ def sample_source_times(
             frac %= 1.0
             if reverse:
                 frac = (1.0 - frac) % 1.0
+            if end_is_unique:
+                times.append(min(float(start) + frac * (length + 1.0), float(end)))
+                continue
         times.append(float(start) + frac * length)
     return times
 
@@ -210,10 +225,11 @@ class RenderSettings:
     phase_offset: float = 0.0       # 0..1, shifts which pose is frame 0 (loop only)
     reverse: bool = False           # play the cycle backwards
     loop_mode: str = "loop"         # loop | oneshot
+    loop_end: str = "auto"          # auto | duplicate | unique (loop only)
 
     # --- Source orientation (independent of sheet order and preview facing) ---
     source_yaw: float = 0.0         # degrees around world Z after import
-    remove_root_motion: bool = False  # re-center travelling clips per frame
+    remove_root_motion: bool = False  # follow the root's straight-line travel
 
     # --- Shared framing (locked scale / anchor for related clips) ---
     framing_mode: str = "fit"       # fit | fixed
@@ -316,12 +332,44 @@ class RenderSettings:
     def estimated_sheet_bytes(self) -> int:
         return self.sheet_pixels() * 4
 
-    def sample_times(self, start: float, end: float) -> list[float]:
+    def sample_times(self, start: float, end: float,
+                     end_is_unique: bool | None = None) -> list[float]:
+        """Sample times for this sheet.
+
+        ``end_is_unique`` is what the renderer found for ``loop_end = "auto"``.
+        Left unset, auto is treated as a repeated end frame.
+        """
         phase = 0.0 if self.loop_mode == "oneshot" else self.phase_offset
+        if self.loop_end == "unique":
+            unique = True
+        elif self.loop_end == "duplicate":
+            unique = False
+        else:
+            unique = bool(end_is_unique)
         return sample_source_times(
             start, end, self.frames,
             loop_mode=self.loop_mode, phase_offset=phase, reverse=self.reverse,
+            end_is_unique=unique and self.loop_mode != "oneshot",
         )
+
+    def with_locked_framing(self, report: dict) -> RenderSettings:
+        """Copy that reuses a finished render's scale, floor line and pivot.
+
+        ``report`` is the framing a render reported (also stored in the JSON
+        sidecar). The copy uses fixed framing, so another clip of the same
+        character comes out at the same size with its feet and root in the same
+        place in the cell.
+        """
+        scale = float(report["ortho_scale"])
+        origin = [float(v) for v in report["origin"]]
+        if not (math.isfinite(scale) and scale > 0 and len(origin) == 3
+                and all(math.isfinite(v) for v in origin)):
+            raise ValueError("That render has no usable framing to lock.")
+        locked = RenderSettings.from_dict(self.to_dict())
+        locked.framing_mode = "fixed"
+        locked.framing_scale = scale
+        locked.framing_origin_x, locked.framing_origin_y, locked.framing_origin_z = origin
+        return locked
 
     def validate(self) -> None:
         problems: list[str] = []
@@ -371,6 +419,8 @@ class RenderSettings:
             problems.append(f"Render height must be between {MIN_RENDER} and {MAX_RENDER}.")
         if self.loop_mode not in VALID_LOOP_MODES:
             problems.append("Loop mode must be 'loop' or 'oneshot'.")
+        if self.loop_end not in VALID_LOOP_ENDS:
+            problems.append("Loop end must be 'auto', 'duplicate' or 'unique'.")
         if self.framing_mode not in VALID_FRAMING_MODES:
             problems.append("Framing mode must be 'fit' or 'fixed'.")
         if self.fit_basis not in VALID_FIT_BASES:

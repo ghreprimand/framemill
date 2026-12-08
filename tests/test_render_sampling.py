@@ -27,6 +27,13 @@ def renderer(monkeypatch):
     monkeypatch.setattr(module, "import_model", lambda path: [])
     monkeypatch.setattr(module, "anim_range", lambda objs: (1, 21))
     monkeypatch.setattr(module, "max_bounds", lambda *args: ((0, 0, 0), (1, 1, 2)))
+    module.unstubbed_measure_clip = module.measure_clip
+    # Measuring the clip visits the range ends before any frame is rendered.
+    # These tests are about which poses get rendered, so it is replaced with a
+    # clip that stands still and ends on a repeat of its first pose.
+    monkeypatch.setattr(module, "measure_clip", lambda objs, cfg, start, end: {
+        "root": None, "reference": "bounds", "start_root": (0.0, 0.0, 0.0),
+        "end_is_unique": False, "period": float(end - start), "travel_xy": (0.0, 0.0)})
     return module, sampled
 
 
@@ -167,24 +174,21 @@ def test_single_override_is_checked_against_detected_range(renderer, tmp_path):
 
 
 def test_remove_root_motion_calls_setup_camera_per_frame(renderer, tmp_path, monkeypatch):
+    # The camera used to aim at the middle of each frame's bounds. It now
+    # follows the straight line between the root's start and end positions, so
+    # the fakes here answer by source time. On this clip (a rigid box sliding
+    # 0.8 units per frame) both give the same numbers.
     module, _ = renderer
     cameras = []
     monkeypatch.setattr(module, "setup_camera",
                         lambda center, size, angle, cfg: cameras.append((center, size)))
-    boxes = [
-        ((0.0, 0.0, 0.0), (1.0, 1.0, 2.0)),
-        ((2.0, 0.0, 0.0), (3.0, 1.0, 2.0)),
-        ((4.0, 0.0, 0.0), (5.0, 1.0, 2.0)),
-        ((6.0, 0.0, 0.0), (7.0, 1.0, 2.0)),
-    ]
-    calls = {"n": 0}
-
-    def fake_bounds(objs):
-        box = boxes[calls["n"] % 4]
-        calls["n"] += 1
-        return box
-
-    monkeypatch.setattr(module, "mesh_bounds", fake_bounds)
+    now = {"t": 0.0}
+    module.bpy.context.scene.frame_set = lambda f, subframe=0: now.update(t=f + subframe)
+    monkeypatch.setattr(module, "mesh_bounds", lambda objs: (
+        (0.8 * now["t"], 0.0, 0.0), (0.8 * now["t"] + 1.0, 1.0, 2.0)))
+    monkeypatch.setattr(module, "measure_clip", lambda objs, cfg, start, end: {
+        "root": None, "reference": "bounds", "start_root": (0.5, 0.5, 1.0),
+        "end_is_unique": False, "period": 10.0, "travel_xy": (8.0, 0.0)})
     cfg = RenderSettings(angles=1, frames=4, remove_root_motion=True, anchor="center",
                          anim_start_override=0, anim_end_override=10).render_config()
     module.render_all("walk.fbx", tmp_path, cfg)
@@ -235,3 +239,166 @@ def test_root_motion_off_sets_camera_once_per_direction(renderer, tmp_path, monk
     cfg = RenderSettings(angles=2, frames=3, remove_root_motion=False).render_config()
     module.render_all("walk.fbx", tmp_path, cfg)
     assert len(cameras) == 2
+
+
+class FakeClip:
+    """A walk whose root travels in a straight line while its limbs swing.
+
+    Everything answers by the scene's current source time, so the renderer's
+    own measuring and sampling run unchanged.
+    """
+
+    def __init__(self, module, monkeypatch, *, speed=(0.0, -0.02), start=0, period=10,
+                 has_bone=True):
+        self.module, self.start, self.period, self.speed = module, start, period, speed
+        self.now = float(start)
+        self.rendered, self.cameras, self.logs = [], [], []
+        scene = module.bpy.context.scene
+        scene.frame_set = lambda f, subframe=0: setattr(self, "now", f + subframe)
+        monkeypatch.setattr(module.bpy.ops.render, "render",
+                            lambda **kw: self.rendered.append(self.now))
+        root = (SimpleNamespace(), SimpleNamespace(name="Hips")) if has_bone else None
+        monkeypatch.setattr(module, "measure_clip", module.unstubbed_measure_clip)
+        monkeypatch.setattr(module, "find_root", lambda objs: root)
+        monkeypatch.setattr(module, "root_position", lambda objs, r: self.root()
+                            if r is not None else module.rm.center_from_bounds(*self.bounds()))
+        monkeypatch.setattr(module, "pose_points", lambda objs, r: self.pose())
+        monkeypatch.setattr(module, "mesh_bounds", lambda objs: self.bounds())
+        monkeypatch.setattr(module, "setup_camera", lambda center, size, angle, cfg:
+                            self.cameras.append((center, module.camera_ortho_scale(size, cfg))))
+        monkeypatch.setattr(module, "log", self.logs.append)
+
+    def phase(self):
+        return ((self.now - self.start) / self.period) % 1.0
+
+    def root(self):
+        t = self.now - self.start
+        return (1.0 + self.speed[0] * t, 2.0 + self.speed[1] * t, 0.5)
+
+    def swing(self):
+        import math
+        return math.sin(2 * math.pi * self.phase())
+
+    def pose(self):
+        return [(0.0, 0.0, 0.0), (0.0, 0.3 * self.swing(), -0.5)]
+
+    def bounds(self):
+        x, y, _ = self.root()
+        swing = self.swing()
+        # One leg reaches further forward than the other reaches back, and the
+        # lowest point lifts off the floor for part of the cycle.
+        return ((x - 0.2, y - 0.2 - 0.25 * max(swing, 0.0), 0.02 * max(-swing, 0.0)),
+                (x + 0.2, y + 0.2 + 0.05 * max(-swing, 0.0), 1.0 - 0.01 * abs(swing)))
+
+    def framing(self):
+        import json
+        line = next(m for m in self.logs if m.startswith("FRAMEMILL: FRAMING "))
+        return json.loads(line.split("FRAMING ", 1)[1])
+
+
+def test_root_motion_follows_the_root_line_not_the_limbs(renderer, tmp_path, monkeypatch):
+    module, _ = renderer
+    clip = FakeClip(module, monkeypatch)
+    cfg = RenderSettings(angles=1, frames=8, remove_root_motion=True, anchor="feet",
+                         anim_start_override=0, anim_end_override=10).render_config()
+    module.render_all("walk.fbx", tmp_path, cfg)
+    assert len(clip.cameras) == 8
+    for i, (center, _) in enumerate(clip.cameras):
+        # Exactly the root's start position plus this frame's share of the
+        # straight-line travel. The lopsided leg swing moves the bounds'
+        # midpoint by up to 0.125 units and must not appear here.
+        assert center[0] == pytest.approx(1.0)
+        assert center[1] == pytest.approx(2.0 - 0.2 * i / 8)
+    # One floor line for the clip: the camera height never follows a lifted foot.
+    assert len({round(center[2], 9) for center, _ in clip.cameras}) == 1
+    assert len({scale for _, scale in clip.cameras}) == 1
+    report = clip.framing()
+    assert report["feet_z"] == 0.0
+    assert report["reference"] == "bone:Hips"
+    assert report["root_travel"] == pytest.approx(0.2)
+    assert report["travel_xy"] == pytest.approx([0.0, -0.2])
+    assert report["origin"][:2] == pytest.approx([1.0, 2.0])
+    assert report["stride_px"] == pytest.approx(0.2 * 128 / report["ortho_scale"], abs=1e-3)
+    assert f"FRAMEMILL: ROOTTRAVEL {0.2:.6g}" in clip.logs
+    assert any(m.startswith("FRAMEMILL: STRIDE_PX ") for m in clip.logs)
+
+
+def test_root_motion_without_a_skeleton_ramps_between_the_bounds(renderer, tmp_path, monkeypatch):
+    module, _ = renderer
+    clip = FakeClip(module, monkeypatch, has_bone=False)
+    cfg = RenderSettings(angles=1, frames=4, remove_root_motion=True,
+                         anim_start_override=0, anim_end_override=10).render_config()
+    module.render_all("crate.glb", tmp_path, cfg)
+    report = clip.framing()
+    assert report["reference"] == "bounds"
+    # Start and end poses match, so the middle of the bounds travels as far as
+    # the object does, and the camera moves along that line at constant speed.
+    assert report["travel_xy"] == pytest.approx([0.0, -0.2])
+    ys = [center[1] for center, _ in clip.cameras]
+    assert [round(ys[i + 1] - ys[i], 9) for i in range(3)] == [-0.05] * 3
+
+
+def test_loop_that_ends_on_its_last_new_pose_wraps_without_a_skipped_frame(
+        renderer, tmp_path, monkeypatch):
+    module, _ = renderer
+    # A ten-frame cycle exported as frames 0-9: frame 9 is the last new pose,
+    # and frame 10 (not in the file) would be the first pose again.
+    clip = FakeClip(module, monkeypatch, period=10)
+    settings = RenderSettings(angles=1, frames=5, remove_root_motion=True,
+                              anim_start_override=0, anim_end_override=9)
+    module.render_all("walk.fbx", tmp_path, settings.render_config())
+    # Evenly spaced through the real ten-frame cycle. Wrapping over the nine
+    # frames in the file would give 0, 1.8, ... 7.2, then jump 2.8 frames back
+    # to the start instead of 2.
+    assert clip.rendered == pytest.approx([0, 2, 4, 6, 8])
+    report = clip.framing()
+    assert report["loop_end"] == "unique"
+    assert report["period"] == 10
+    assert report["sample_times"] == pytest.approx([0, 2, 4, 6, 8])
+    # The stride covers the whole cycle, including the frame the file leaves out.
+    assert report["root_travel"] == pytest.approx(0.2)
+    assert settings.sample_times(0, 9, end_is_unique=True) == pytest.approx(clip.rendered)
+
+    clip.rendered.clear()
+    settings.loop_end = "duplicate"
+    module.render_all("walk.fbx", tmp_path, settings.render_config())
+    assert clip.rendered == pytest.approx([0, 1.8, 3.6, 5.4, 7.2])
+
+
+def test_loop_whose_end_repeats_the_start_keeps_the_usual_wrap(renderer, tmp_path, monkeypatch):
+    module, _ = renderer
+    clip = FakeClip(module, monkeypatch, period=10)
+    cfg = RenderSettings(angles=1, frames=4, anim_start_override=0,
+                         anim_end_override=10).render_config()
+    module.render_all("walk.fbx", tmp_path, cfg)
+    assert clip.rendered == [0, 2.5, 5, 7.5]
+    assert clip.framing()["loop_end"] == "duplicate"
+
+
+def test_locked_framing_puts_related_clips_under_one_camera(renderer, tmp_path, monkeypatch):
+    module, _ = renderer
+    walk = FakeClip(module, monkeypatch)
+    settings = RenderSettings(angles=1, frames=4, remove_root_motion=True,
+                              anim_start_override=0, anim_end_override=10)
+    module.render_all("walk.fbx", tmp_path, settings.render_config())
+    fitted = list(walk.cameras)
+    locked = settings.with_locked_framing(walk.framing())
+    assert locked.framing_mode == "fixed"
+
+    # The same walk under the locked framing is the same sheet.
+    walk.cameras.clear()
+    module.render_all("walk.fbx", tmp_path, locked.render_config())
+    for (a, a_scale), (b, b_scale) in zip(fitted, walk.cameras, strict=True):
+        assert b == pytest.approx(a, abs=1e-5)
+        assert b_scale == pytest.approx(a_scale, abs=1e-5)
+
+    # An idle of the same character stands still with different bounds. Fit
+    # would size and centre it on those; locked, it gets the walk's camera.
+    idle = FakeClip(module, monkeypatch, speed=(0.0, 0.0))
+    monkeypatch.setattr(module, "mesh_bounds",
+                        lambda objs: ((0.7, 1.9, 0.0), (1.4, 2.2, 0.9)))
+    module.render_all("idle.fbx", tmp_path, locked.render_config())
+    assert len(idle.cameras) == 4
+    for center, scale in idle.cameras:
+        assert center == pytest.approx(fitted[0][0], abs=1e-5)
+        assert scale == pytest.approx(fitted[0][1], abs=1e-5)

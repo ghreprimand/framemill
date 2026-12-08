@@ -53,6 +53,12 @@ def _settings_from_args(a: argparse.Namespace) -> tuple[RenderSettings, str, str
         if a.frames < 1:
             raise ValueError("--frames must be a positive integer.")
         settings = dataclasses.replace(settings, frames=a.frames)
+    if getattr(a, "lock_framing", None):
+        try:
+            sidecar = json.loads(Path(a.lock_framing).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Could not read {a.lock_framing}: {exc}") from exc
+        settings = settings.with_locked_framing(recipe.framing_from_metadata(sidecar))
     settings.validate()
     return settings, model, idle
 
@@ -95,9 +101,11 @@ def _cmd_render(a: argparse.Namespace) -> None:
         def prog(p: blender.RenderProgress) -> None:
             print(f"\r{p.stage}", end="", flush=True)
 
-        blender.render(bpath, model, frames_dir, settings,
-                       idle_path=idle, on_progress=prog)
+        report = blender.render(bpath, model, frames_dir, settings,
+                                idle_path=idle, on_progress=prog)
         print()
+        if report:
+            print(recipe.framing_summary(report))
         sheet = compositor.build_sheet(frames_dir, settings)
         meta = None
         if a.metadata:
@@ -108,6 +116,7 @@ def _cmd_render(a: argparse.Namespace) -> None:
                 source_fps=None if inspected is None else inspected.get("fps"),
                 replacement_used=bool(idle),
                 replacement_name=Path(idle).name if idle else None,
+                render_report=report,
             )
         try:
             written = _write_render_outputs(sheet, out, formats, a.magic_pink, meta)
@@ -164,6 +173,9 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--format", default="png", help="comma list: png,tga")
     r.add_argument("--magic-pink", action="store_true", help="TGA: transparent -> magenta (legacy engines)")
     r.add_argument("--metadata", action="store_true", help="write a JSON sidecar next to each image")
+    r.add_argument("--lock-framing", metavar="SIDECAR",
+                   help="reuse the scale, floor line and pivot recorded in another sheet's "
+                        "JSON sidecar, so this sheet lines up with it")
     r.set_defaults(func=_cmd_render)
 
     i = sub.add_parser("inspect", help="print animation range, fps, mesh count and dimensions")

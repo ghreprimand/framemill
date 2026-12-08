@@ -7,6 +7,7 @@ Reads a JSON config produced from framemill.settings.RenderSettings and renders
 one PNG per (direction, frame) named "<DIR>_<NN>.png". All tuning values come
 from the config; nothing project-specific is hardcoded.
 """
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +16,22 @@ from pathlib import Path
 
 import bpy
 import mathutils
+
+
+def _load_root_motion():
+    """Load framemill/root_motion.py (pure Python) from beside this script.
+
+    Blender's Python does not have the framemill package on its path, and the
+    root-motion math must be the same code the unit tests cover.
+    """
+    path = Path(__file__).resolve().parent.parent / "root_motion.py"
+    spec = importlib.util.spec_from_file_location("framemill_root_motion", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rm = _load_root_motion()
 
 DIRECTIONS = {
     1: ["S"],
@@ -143,7 +160,8 @@ def apply_source_yaw(objs, yaw_deg):
     empty.rotation_euler = (0.0, 0.0, math.radians(yaw))
 
 
-def sample_source_time(fi, frames, start, end, loop_mode="loop", phase=0.0, reverse=False):
+def sample_source_time(fi, frames, start, end, loop_mode="loop", phase=0.0, reverse=False,
+                       end_is_unique=False):
     """Match framemill.settings.sample_source_times for a single output index."""
     length = float(end) - float(start)
     count = max(int(frames), 1)
@@ -158,6 +176,9 @@ def sample_source_time(fi, frames, start, end, loop_mode="loop", phase=0.0, reve
     frac %= 1.0
     if reverse:
         frac = (1.0 - frac) % 1.0
+    if end_is_unique:
+        # The cycle is one frame longer than the range; see settings.py.
+        return min(float(start) + frac * (length + 1.0), float(end))
     return float(start) + frac * length
 
 
@@ -236,31 +257,106 @@ def max_bounds(objs, start, end):
     return center, size
 
 
-def _size_from_bounds(lo, hi):
-    return (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+def find_root(objs):
+    """(armature, pose bone) that carries the character's ground travel, or None."""
+    for o in objs:
+        if getattr(o, "type", None) != "ARMATURE":
+            continue
+        pose = getattr(o, "pose", None)
+        bones = list(pose.bones) if pose is not None else []
+        if not bones:
+            continue
+        name = rm.pick_root_bone(
+            [(b.name, b.parent.name if b.parent is not None else None) for b in bones])
+        for bone in bones:
+            if bone.name == name:
+                return o, bone
+    return None
 
 
-def _center_from_bounds(lo, hi):
-    return ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0)
+def _point(vec):
+    return (float(vec[0]), float(vec[1]), float(vec[2]))
 
 
-def _fit_framing_size(per_frame, remove_root_motion):
-    if not per_frame:
-        return (1.0, 1.0, 1.0)
-    if remove_root_motion:
-        sizes = [_size_from_bounds(lo, hi) for lo, hi in per_frame]
-        return tuple(max(s[i] for s in sizes) for i in range(3))
-    ulo = tuple(min(b[0][i] for b in per_frame) for i in range(3))
-    uhi = tuple(max(b[1][i] for b in per_frame) for i in range(3))
-    return _size_from_bounds(ulo, uhi)
+def root_position(objs, root):
+    """World position of the tracked root at the current frame.
+
+    Without an armature the middle of the mesh bounds stands in for it.
+    """
+    if root is not None:
+        arm, bone = root
+        return _point(arm.matrix_world @ bone.head)
+    return rm.center_from_bounds(*mesh_bounds(objs))
 
 
-def _xy_travel(positions):
-    if len(positions) < 2:
-        return 0.0
-    dx = positions[-1][0] - positions[0][0]
-    dy = positions[-1][1] - positions[0][1]
-    return math.hypot(dx, dy)
+def pose_points(objs, root):
+    """The current pose with travel removed: every point relative to the root."""
+    if root is not None:
+        arm, bone = root
+        origin = arm.matrix_world @ bone.head
+        return [_point((arm.matrix_world @ b.head) - origin) for b in arm.pose.bones]
+    lo, hi = mesh_bounds(objs)
+    c = rm.center_from_bounds(lo, hi)
+    return [tuple(lo[i] - c[i] for i in range(3)), tuple(hi[i] - c[i] for i in range(3))]
+
+
+def measure_clip(objs, cfg, start, end):
+    """Find where the root is at each end of the range and how the loop closes."""
+    scene = bpy.context.scene
+    orig = scene.frame_current
+    root = find_root(objs)
+    scene.frame_set(int(start))
+    start_bounds = mesh_bounds(objs)
+    start_root, start_pose = root_position(objs, root), pose_points(objs, root)
+    scene.frame_set(int(end))
+    end_bounds = mesh_bounds(objs)
+    end_root, end_pose = root_position(objs, root), pose_points(objs, root)
+    size = rm.size_from_bounds(*start_bounds)
+    if root is not None:
+        # A rig can keep its root bone at the origin and move the mesh another
+        # way. Trust the bone only if it went where the mesh went.
+        c0, c1 = rm.center_from_bounds(*start_bounds), rm.center_from_bounds(*end_bounds)
+        bone_travel = (end_root[0] - start_root[0], end_root[1] - start_root[1])
+        mesh_travel = (c1[0] - c0[0], c1[1] - c0[1])
+        if not rm.root_carries_travel(bone_travel, mesh_travel, max(size[0], size[1])):
+            log(f"FRAMEMILL: warning - bone {root[1].name} does not follow the mesh; "
+                "tracking the mesh bounds instead")
+            root = None
+            scene.frame_set(int(start))
+            start_root, start_pose = root_position(objs, root), pose_points(objs, root)
+            scene.frame_set(int(end))
+            end_root, end_pose = root_position(objs, root), pose_points(objs, root)
+    scene.frame_set(orig)
+
+    looping = (cfg.get("loop_mode", "loop") or "loop") != "oneshot"
+    choice = cfg.get("loop_end", "auto") or "auto"
+    if not looping or end <= start:
+        unique = False
+    elif choice == "unique":
+        unique = True
+    elif choice == "duplicate":
+        unique = False
+    else:
+        unique = rm.loop_end_is_unique(start_pose, end_pose, size[2])
+    period = rm.cycle_period(start, end, unique)
+    travel = rm.travel_per_cycle(start_root, end_root, start, end, period)
+    if unique and int(end) - int(start) >= 2:
+        # The step back to the first pose is not in the file; estimate it from
+        # the steps next to it rather than assuming the root moves evenly.
+        scene.frame_set(int(start) + 1)
+        second = root_position(objs, root)
+        scene.frame_set(int(end) - 1)
+        before_last = root_position(objs, root)
+        scene.frame_set(orig)
+        travel = rm.open_loop_travel(start_root, second, before_last, end_root)
+    return {
+        "root": root,
+        "reference": f"bone:{root[1].name}" if root is not None else "bounds",
+        "start_root": start_root,
+        "end_is_unique": unique,
+        "period": period,
+        "travel_xy": travel,
+    }
 
 
 def setup_camera(center, size, angle_deg, cfg):
@@ -354,6 +450,31 @@ def setup_render(cfg, preview):
     links.new(bg.outputs["Background"], out.inputs["Surface"])
 
 
+def report_framing(cfg, clip, framing, start, end, times):
+    """Tell the host what this render used, so related clips can reuse it."""
+    scale = camera_ortho_scale(framing["size"], cfg)
+    travel = math.hypot(*clip["travel_xy"])
+    stride = rm.stride_px(travel, cfg.get("frame_width") or 96, cfg.get("frame_height") or 128,
+                          cfg.get("render_width") or 0, cfg.get("render_height") or 0, scale)
+    log(f"FRAMEMILL: ROOTTRAVEL {travel:.6g}")
+    log(f"FRAMEMILL: STRIDE_PX {stride:.6g}")
+    log("FRAMEMILL: FRAMING " + json.dumps({
+        "ortho_scale": round(scale, 6),
+        "origin": [round(float(v), 6) for v in framing["target"]],
+        "feet_z": round(float(framing["feet_z"]), 6),
+        "root_travel": round(travel, 6),
+        "travel_xy": [round(float(v), 6) for v in clip["travel_xy"]],
+        "stride_px": round(stride, 4),
+        "reference": clip["reference"],
+        "root_motion_removed": bool(cfg.get("remove_root_motion", False)),
+        "loop_end": "unique" if clip["end_is_unique"] else "duplicate",
+        "period": clip["period"],
+        "source_start": start,
+        "source_end": end,
+        "sample_times": [round(float(t), 6) for t in times],
+    }))
+
+
 def render_all(model, out_dir, cfg, idle=None, preview=False):
     full_layout = cfg.get("_layout")
     if not full_layout:
@@ -382,9 +503,6 @@ def render_all(model, out_dir, cfg, idle=None, preview=False):
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     total = len(layout) * frames
 
-    def sample_frame(fi, start, end):
-        return sample_source_time(fi, frames, start, end, loop_mode, phase, reverse)
-
     def render_from(path, frame_indices, ref=None, idle_pose=False):
         clear_scene()
         objs = import_model(path)
@@ -400,23 +518,54 @@ def render_all(model, out_dir, cfg, idle=None, preview=False):
         if end - start > 10000:
             raise ValueError("Source range must span at most 10000 frames; trim the source range.")
         remove = bool(cfg.get("remove_root_motion", False))
+        fixed = cfg.get("framing_mode") == "fixed"
+        scene = bpy.context.scene
+        clip = measure_clip(objs, cfg, start, end)
+
+        def sample_frame(fi, count=frames):
+            return sample_source_time(fi, count, start, end, loop_mode, phase, reverse,
+                                      clip["end_is_unique"])
+
+        # Framing and the report use the full sheet's samples even for a
+        # preview, so the preview shows the size the sheet will have.
+        sheet_frames = max(int(cfg.get("frames", frames) or 1), 1)
+        times = [sample_frame(i, sheet_frames) for i in range(sheet_frames)]
+
         if ref:
-            center, size = ref
+            framing = dict(ref)
+            framing["travel_xy"] = (0.0, 0.0)
+            if remove and not fixed:
+                # The replacement pose stands on its own root, on the main
+                # clip's floor line and at its scale.
+                idle_idx = cfg.get("idle_frame_index")
+                scene.frame_set(int(idle_idx if idle_idx is not None else end))
+                here = root_position(objs, clip["root"])
+                framing["target"] = (here[0], here[1], framing["target"][2])
         elif remove:
-            times = [sample_frame(i, start, end) for i in range(max(int(frames), 1))]
-            orig = bpy.context.scene.frame_current
+            orig = scene.frame_current
             sampled = []
             for af in times:
-                bpy.context.scene.frame_set(math.floor(af), subframe=af % 1.0)
+                scene.frame_set(math.floor(af), subframe=af % 1.0)
                 sampled.append(mesh_bounds(objs))
-            bpy.context.scene.frame_set(orig)
-            size = _fit_framing_size(sampled, True)
-            center = _center_from_bounds(*sampled[0]) if sampled else (0.0, 0.0, 0.0)
-            travel = _xy_travel([_center_from_bounds(lo, hi) for lo, hi in sampled])
-            log(f"FRAMEMILL: ROOTTRAVEL {travel:.6g}")
+            scene.frame_set(orig)
+            anchor = ((float(cfg.get("framing_origin_x", 0.0) or 0.0),
+                       float(cfg.get("framing_origin_y", 0.0) or 0.0)) if fixed
+                      else (clip["start_root"][0], clip["start_root"][1]))
+            targets = [rm.compensated_xy(anchor, clip["travel_xy"],
+                                         rm.travel_fraction(af, start, clip["period"]))
+                       for af in times]
+            size = rm.framed_size(sampled, targets)
+            floor = rm.clip_floor_z(sampled)
+            center = (anchor[0], anchor[1], floor + size[2] / 2.0)
+            framing = {"size": size, "target": camera_target(center, size, cfg),
+                       "feet_z": floor, "travel_xy": clip["travel_xy"]}
         else:
             center, size = max_bounds(objs, start, end)
-        target = camera_target(center, size, cfg)
+            framing = {"size": size, "target": camera_target(center, size, cfg),
+                       "feet_z": center[2] - size[2] / 2.0, "travel_xy": (0.0, 0.0)}
+        size, target = framing["size"], framing["target"]
+        if not ref:
+            report_framing(cfg, clip, framing, start, end, times)
         setup_render(cfg, preview)
         counter = render_from.counter
         for name, deg in layout:
@@ -428,21 +577,22 @@ def render_all(model, out_dir, cfg, idle=None, preview=False):
                     idle_idx = cfg.get("idle_frame_index")
                     af = idle_idx if idle_idx is not None else end
                 else:
-                    af = sample_frame(fi, start, end)
-                bpy.context.scene.frame_set(math.floor(af), subframe=af % 1.0)
+                    af = sample_frame(fi)
+                scene.frame_set(math.floor(af), subframe=af % 1.0)
                 if remove:
-                    flo, fhi = mesh_bounds(objs)
-                    fcenter = _center_from_bounds(flo, fhi)
-                    aimed = camera_target(fcenter, _size_from_bounds(flo, fhi), cfg)
-                    per_target = (fcenter[0], fcenter[1], aimed[2])
+                    # Follow the root's straight-line travel only. The camera
+                    # height is the clip's, so nothing bobs with a lifted foot.
+                    frac = 0.0 if idle_pose else rm.travel_fraction(af, start, clip["period"])
+                    xy = rm.compensated_xy(target, framing["travel_xy"], frac)
+                    per_target = (xy[0], xy[1], target[2])
                     setup_camera(per_target, size, deg, cfg)
                     setup_light(per_target, deg, cfg)
-                bpy.context.scene.render.filepath = os.path.join(out_dir, f"{name}_{fi:02d}.png")
+                scene.render.filepath = os.path.join(out_dir, f"{name}_{fi:02d}.png")
                 bpy.ops.render.render(write_still=True)
                 counter += 1
                 log(f"FRAMEMILL: PROGRESS {counter}/{total}")
         render_from.counter = counter
-        return center, size
+        return framing
 
     render_from.counter = 0
     if idle:

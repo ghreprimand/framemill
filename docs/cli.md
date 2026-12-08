@@ -33,7 +33,8 @@ framemill render walk.fbx -o hero_compat --frames 11 --idle idle.fbx   # advance
 | `--idle` | Advanced. Replace frame 0 with a second model's pose. Keeps the total count, no blending. See below. |
 | `--format` | Comma list of `png` and/or `tga`. Default `png`. |
 | `--magic-pink` | TGA only. Write transparent pixels as magenta for legacy engines. |
-| `--metadata` | Write a JSON sidecar next to each image. |
+| `--metadata` | Write a JSON sidecar next to each image. It records the framing the render used and the stride in pixels. |
+| `--lock-framing` | Path to another sheet's JSON sidecar. Renders with that sheet's scale, floor line and pivot (fixed framing), so the two sheets line up. |
 | `--blender` | Path to the Blender executable, if auto-detection fails. |
 
 Oversized sheets and inverted source ranges are rejected before Blender starts.

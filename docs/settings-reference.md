@@ -39,7 +39,8 @@ See [Orientation](orientation.md) for the full direction model.
 | `anim_start_override` | none | Trim the detected source start frame. |
 | `anim_end_override` | none | Trim the detected source end frame. |
 | `idle_frame_index` | none | Advanced first-frame replacement slot. |
-| `remove_root_motion` | `false` | Re-center the camera and light on the character every frame so a travelling clip stays centered in the cell. Fit sizing then uses the largest single-frame extent. Leave off when the source is already in-place (for example Mixamo In Place). |
+| `loop_end` | `auto` | Loop only. What the last frame of the source range is. `duplicate`: a repeat of the first pose, so one cycle is `end - start` frames (how Mixamo and most tools export a loop). `unique`: the last new pose, so one cycle is `end - start + 1` frames; sampling it as a duplicate would skip a frame of motion at the wrap. `auto` compares the two poses at render time and picks; the choice is recorded in the sidecar. |
+| `remove_root_motion` | `false` | Keep a travelling clip in the cell. The camera and light follow the straight line the root travels over one cycle, at constant speed, from the root's position at the range start. They do not follow the limbs, so a swinging arm or leg cannot push the character sideways, and the floor line is the lowest point of the whole clip, so a lifted toe cannot bob it. Fit sizing holds every frame around that line. The root is the armature's hips/pelvis bone (or its first parentless bone); a model without a skeleton uses the middle of its bounds at the range ends. The render reports the travel and the stride in pixels. Leave off when the source is already in-place (for example Mixamo In Place). |
 
 ## Source facing
 
@@ -55,9 +56,15 @@ See [Orientation](orientation.md) for the full direction model.
 | `fit_basis` | `contain` | Fit mode only. `contain` (default) uses the larger of height and width so a pose is not cropped; `height` scales to character height; `width` scales to the wider of X and Y. |
 | `ortho_scale_mult` | `1.0` | Extra margin beyond the automatic fill. `1.0` fills the cell; raise for more breathing room (the model looks smaller). |
 | `framing_scale` | `2.0` | World-unit orthographic scale in fixed mode. |
-| `framing_origin_x/y/z` | `0.0` | World-unit look-at point, fixed mode only. |
+| `framing_origin_x/y/z` | `0.0` | World-unit look-at point, fixed mode only. With `remove_root_motion` on, this is where the camera aims at the start of the cycle. |
 | `anchor` | `feet` | `feet` keeps the lowest point at a consistent cell position (best when the engine places actors by their feet); `center` uses the bounds centre. Fit mode only; fixed mode uses the origin. |
 | `output_offset_x/y` | `0` | Finished-cell pixels. +X right, +Y down. |
+
+**Lock framing** (Camera section) copies the scale and look-at point of the last rendered
+sheet into `framing_mode = fixed`, `framing_scale` and `framing_origin_x/y/z`. Render the
+walk, lock, then load the idle or stairs clip: it renders at the same size, with the same
+floor line and the same pivot. Before any sheet has been rendered the button copies the
+current preview instead. The CLI equivalent is `--lock-framing walk_sheet.json`.
 
 Use fixed world scale plus a shared origin and offsets so related sheets (walk, idle,
 attack) line up. Fit mode maximizes each clip on its own and can shift between poses.

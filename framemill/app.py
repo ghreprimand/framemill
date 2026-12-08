@@ -48,6 +48,46 @@ def preview_settings(settings: RenderSettings, facing: str = "S") -> RenderSetti
     return dataclasses.replace(settings, angles=8, start_direction=facing)
 
 
+def remember_framing(memory: dict | None, report: dict | None, source: str,
+                     preview: bool) -> dict | None:
+    """Which render Lock framing copies, after a new render reports its framing.
+
+    A finished sheet always becomes the reference. A preview only does so while
+    no sheet has been rendered, so loading the next clip (which previews it)
+    does not replace the sheet the other clips are meant to match.
+    """
+    if not isinstance(report, dict) or "ortho_scale" not in report or "origin" not in report:
+        return memory
+    if preview and memory is not None and memory.get("kind") == "sheet":
+        return memory
+    return {"report": report, "source": source, "kind": "preview" if preview else "sheet"}
+
+
+def lock_framing_label(memory: dict | None) -> str:
+    if memory is None:
+        return "Lock framing"
+    if memory.get("kind") == "sheet":
+        return f"Lock framing to last sheet ({memory.get('source')})"
+    return f"Lock framing to this preview ({memory.get('source')})"
+
+
+def lock_framing_note(memory: dict | None) -> str:
+    if memory is None:
+        return ("Render the clip the others should match, then lock its framing: the next clips "
+                "render at the same size, floor line and pivot.")
+    return (f"{recipe.framing_summary(memory['report'])}. Lock, then load the idle or stairs clip "
+            "and render: it comes out at the same size, floor line and pivot.")
+
+
+def stride_note(report: dict | None) -> str:
+    """' Stride 41.25 px per cycle.' when the render measured ground travel."""
+    try:
+        stride = float((report or {}).get("stride_px") or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    return f" Stride {stride:.2f} px per cycle." if stride > 0.005 else ""
+
+
 def reset_workspace_settings() -> tuple[RenderSettings, ExportConfig]:
     """Default render + export settings. Does not touch model or Blender path."""
     return RenderSettings(), copy.deepcopy(EXPORT_PRESETS[DEFAULT_EXPORT].config)
@@ -120,6 +160,10 @@ def main(page: ft.Page) -> None:
     last_sheet_settings = None
     last_sheet_source = ""
     last_sheet_detected: dict = {}
+    last_sheet_framing: dict | None = None
+    # Framing of the render that Lock framing would copy. It outlives a source
+    # change, so a walk can be rendered, then an idle loaded and locked to it.
+    framing_memory: dict | None = None
     PREVIEW_FIELDS = {
         "camera_pitch", "ortho_scale_mult", "camera_distance", "framing_mode",
         "framing_scale", "framing_origin_x", "framing_origin_y", "framing_origin_z",
@@ -128,7 +172,7 @@ def main(page: ft.Page) -> None:
         "look", "exposure", "gamma", "specular_ior", "source_yaw", "loop_mode",
         "phase_offset", "reverse", "anim_start_override", "anim_end_override",
         "frames", "frame_width", "frame_height", "samples", "engine",
-        "remove_root_motion", "fit_basis",
+        "remove_root_motion", "fit_basis", "loop_end",
     }
     detected = {"frame_start": None, "frame_end": None, "fps": None,
                 "action": None, "duration_frames": None,
@@ -200,6 +244,17 @@ def main(page: ft.Page) -> None:
     source_clip_motion = text("Load a model to read its animation range.", 11, MUTED)
     idle_name = text("No replacement model", 11, MUTED, expand=True,
                      no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)
+    # Built once and updated in place: a render finishing must not rebuild the
+    # inspector under a slider the user is still dragging.
+    lock_btn = button(lock_framing_label(None), ft.Icons.LOCK_OUTLINE,
+                      lambda e: lock_framing(), disabled=True)
+    lock_note = text(lock_framing_note(None), 11, MUTED)
+
+    def sync_lock_controls():
+        lock_btn.content = lock_framing_label(framing_memory)
+        lock_btn.disabled = framing_memory is None
+        lock_note.value = lock_framing_note(framing_memory)
+
     headline = text("Your next character starts here.", 24, TEXT, ft.FontWeight.W_600)
     subtitle = text("A 3D source. Every direction. Ready for your game.", 12, MUTED)
     result_badge = text("WORKSPACE", 10, ACCENT, ft.FontWeight.W_600)
@@ -473,6 +528,7 @@ def main(page: ft.Page) -> None:
                                         "Use Fixed world scale for pixel-identical sizing across clips. "
                                         "Output offsets are finished-cell pixels (+X right, +Y down). "
                                         "Viewer pan/zoom is display-only.", 11, MUTED),
+                                   lock_btn, lock_note,
                                    slider("Orbit distance · camera and light", "camera_distance", .5, 10, 95),
                                    text("Orbit distance is not zoom: it places the camera and the light. "
                                         "Use Framing or Fixed world scale to change how large the character is.", 11, MUTED)]),
@@ -528,12 +584,25 @@ def main(page: ft.Page) -> None:
                     else text("Phase is ignored for one-shot clips.", 11, MUTED),
                     ft.Switch(label="Reverse playback", value=settings.reverse, active_color=ACCENT,
                               on_change=lambda e: change("reverse", e.control.value)),
-                    ft.Switch(label="Remove root motion (re-center each frame)",
+                    ft.Container(ft.Column([
+                        dropdown("Loop end frame", settings.loop_end,
+                                 [("auto", "Detect"), ("duplicate", "Repeats the first pose"),
+                                  ("unique", "Last new pose")],
+                                 lambda v: change("loop_end", v)),
+                        text("Most exported loops end on a copy of their first pose. If yours ends on "
+                             "the last new pose instead, the cycle is one frame longer than the range; "
+                             "Detect compares the two poses and wraps without skipping a frame.",
+                             11, MUTED),
+                    ], spacing=6, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                                 visible=settings.loop_mode != "oneshot"),
+                    ft.Switch(label="Remove root motion",
                               value=settings.remove_root_motion, active_color=ACCENT,
                               on_change=lambda e: change("remove_root_motion", e.control.value)),
-                    text("For animations that travel across the ground. Keeps the character centered "
-                         "in every frame. Not needed if your source is already in-place "
-                         "(for example Mixamo In Place).", 11, MUTED),
+                    text("For animations that travel across the ground. The camera follows the "
+                         "straight line the root travels, at constant speed, so swinging limbs "
+                         "cannot push the character around in the cell and the floor line stays "
+                         "put. The stride in pixels is reported after a render. Not needed if "
+                         "your source is already in-place (for example Mixamo In Place).", 11, MUTED),
                     text("Loop wraps and skips the final endpoint so a walk cycle does not repeat its first pose. "
                          "One-shot includes both endpoints when there are two or more frames; "
                          "a single frame is the start pose (or the end pose if reversed). "
@@ -574,6 +643,23 @@ def main(page: ft.Page) -> None:
         settings.framing_mode = value
         build_inspector()
         mark_changed()
+
+    def lock_framing(e=None):
+        if framing_memory is None:
+            notify("Render a preview or a sheet first, then lock its framing.")
+            return
+        try:
+            locked = settings.with_locked_framing(framing_memory["report"])
+        except (KeyError, TypeError, ValueError) as exc:
+            notify(f"Could not lock framing: {exc}")
+            return
+        for name in ("framing_mode", "framing_scale", "framing_origin_x",
+                     "framing_origin_y", "framing_origin_z"):
+            setattr(settings, name, getattr(locked, name))
+        build_inspector()
+        mark_changed()
+        notify(f"Framing locked to {framing_memory['source']}. "
+               "Other clips of this character now render at the same size, floor line and pivot.")
 
     def nudge_yaw(delta):
         settings.source_yaw = float(settings.source_yaw or 0) + delta
@@ -681,7 +767,7 @@ def main(page: ft.Page) -> None:
 
     def set_source(path, for_idle=False):
         nonlocal model, idle, result, result_settings, playing, preview_facing, view, view_reset_pending
-        nonlocal last_sheet, last_sheet_settings, last_sheet_source
+        nonlocal last_sheet, last_sheet_settings, last_sheet_source, last_sheet_framing
         if for_idle:
             idle = path
             idle_name.value = Path(path).name
@@ -696,6 +782,7 @@ def main(page: ft.Page) -> None:
             last_sheet = last_sheet_settings = None
             last_sheet_source = ""
             last_sheet_detected.clear()
+            last_sheet_framing = None
             playing = False
             model_name.value = Path(path).name
             model_detail.value = f"{Path(path).suffix[1:].upper()}  ·  {Path(path).stat().st_size / 1024**2:.1f} MB"
@@ -981,6 +1068,7 @@ def main(page: ft.Page) -> None:
     def render_job(preview, job, source, idle_source, executable, seq):
         nonlocal result, result_settings, result_source, is_preview, stale, direction, frame, view_reset_pending
         nonlocal last_sheet, last_sheet_settings, last_sheet_source
+        nonlocal last_sheet_framing, framing_memory
         nonlocal pending_preview, pending_sheet
 
         def update(p):
@@ -991,8 +1079,8 @@ def main(page: ft.Page) -> None:
         try:
             with tempfile.TemporaryDirectory(prefix="framemill-") as tmp:
                 frames_dir = Path(tmp) / "frames"
-                blender.render(executable, source, frames_dir, job, idle_path=idle_source,
-                               preview=preview, on_progress=update, cancel=cancel)
+                report = blender.render(executable, source, frames_dir, job, idle_path=idle_source,
+                                        preview=preview, on_progress=update, cancel=cancel)
                 image = compositor.build_preview(frames_dir, job) if preview else compositor.build_sheet(frames_dir, job)
             if preview and seq is not None and seq != preview_seq:
                 return
@@ -1010,13 +1098,19 @@ def main(page: ft.Page) -> None:
                 last_sheet_source = source
                 last_sheet_detected.clear()
                 last_sheet_detected.update(result_detected)
+                last_sheet_framing = report
                 stale, direction, frame = False, 0, 0
                 names = [name for name, _ in job.direction_layout()]
                 direction = names.index(preview_facing) if preview_facing in names else 0
             result_badge.value = ("CHANGES PENDING" if preview and last_sheet is not None
                                   else "SOURCE PREVIEW" if preview else "SHEET READY")
             status.value = ("Preview updated. Render sheet to replace the exportable sheet." if preview
-                            else "Sheet ready. Review the motion, then choose Export sprite sheet.")
+                            else "Sheet ready. Review the motion, then choose Export sprite sheet."
+                            + stride_note(report))
+            remembered = remember_framing(framing_memory, report, Path(source).name, preview)
+            if remembered is not framing_memory:
+                framing_memory = remembered
+                sync_lock_controls()
             persist()
             show_result(True)
             if view_reset_pending:
@@ -1475,6 +1569,7 @@ def main(page: ft.Page) -> None:
                         playback_fps=fps,
                         replacement_used=bool(idle),
                         replacement_name=Path(idle).name if idle else None,
+                        render_report=last_sheet_framing,
                     )
                 if page.web:
                     with tempfile.TemporaryDirectory() as tmp:

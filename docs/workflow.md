@@ -42,8 +42,8 @@ applies ready-made animations.
 - Choose a motion, for example "Walking", "Idle", or an attack.
 - For anything the game moves across the ground, turn **In Place** on so the cycle keeps
   the character centered in every frame. If a clip already has its travel baked in, you can
-  instead enable **Remove root motion** in framemill (Layout & timing) to re-center each
-  frame at render time.
+  instead enable **Remove root motion** in framemill (Layout & timing): the camera follows
+  the root's straight-line travel, and the render reports the stride in pixels.
 
 **Download with the settings framemill needs**
 
@@ -77,9 +77,15 @@ Download each animation you want as its own file (`walk.fbx`, `idle.fbx`, `attac
 Export each animation separately (`hero_walk.png`, `hero_idle.png`, ...). So they line up in
 your engine, use the same framing for all of them:
 
-- Switch **Camera -> Framing mode** to **Fixed world scale**.
-- Set the same world-unit origin (usually the character root at 0, 0, 0) and the same output
-  offsets for every sheet.
+1. Load the walk and **Render sheet**. Export it.
+2. In **Camera**, press **Lock framing to last sheet**. Framing mode switches to **Fixed
+   world scale** with the walk's scale and look-at point filled in.
+3. Load the idle (or stairs) clip, **Render sheet**, and export. It has the walk's size,
+   floor line and pivot. Keep the same output offsets for every sheet.
+
+Saving a recipe after step 2 keeps the locked framing for later clips. From the command
+line, render the walk with `--metadata` and pass `--lock-framing walk_sheet.json` for the
+others. You can also type a scale and origin into Fixed world scale by hand.
 
 Fit mode sizes each clip to its own bounds and will shift between clips whose poses differ.
 See [Settings reference](settings-reference.md) for every control.
@@ -95,11 +101,14 @@ See [Settings reference](settings-reference.md) for every control.
 ## How frames are sampled
 
 - framemill takes the range of the **first active action found on an imported object**. If
-  none is found, it uses Blender's scene range. There is no NLA or multi-clip selector and no
-  automatic stride detection. Export one intended animation per file.
+  none is found, it uses Blender's scene range. There is no NLA or multi-clip selector.
+  Export one intended animation per file. The stride of a clip that travels is measured from
+  its root and reported after a render.
 - **Loop** keeps the walk-cycle formula: with phase zero and forward playback, sample `i` is
   `start + (i / frame_count) * (end - start)`. Fractional frames are evaluated. The final
   endpoint is excluded so a loop does not repeat its first pose. Phase wraps; reverse wraps.
+  If the range ends on its last new pose rather than a copy of the first (**Loop end frame**),
+  one cycle is a frame longer and `end - start + 1` replaces `end - start`.
 - **One-shot** includes both endpoints when there are two or more frames, ignores phase, and
   reverses without wrapping. A single one-shot frame is the start pose (or the end pose if
   reverse is on). Preview playback stops on the last frame instead of looping.

@@ -48,6 +48,7 @@ model.fbx ──> Blender (headless, render_sprites.py) ──> per-angle PNG fr
 | `framemill/cli.py` | Command-line entry point (`render`, `inspect`, `gui`). |
 | `framemill/settings.py` | `RenderSettings`, sampling math, framing, validation, presets. |
 | `framemill/blender/` | Blender location (`locate.py`), the headless runner, `render_sprites.py`. |
+| `framemill/root_motion.py` | Root-motion and stride math. Pure Python; `render_sprites.py` loads it by path inside Blender, so the renderer and the tests run the same code. |
 | `framemill/compositor.py` | Crop, Lanczos downscale, and sheet tiling. |
 | `framemill/export.py` | Output format, depth, background, edge bleed, dithering, palettes. |
 | `framemill/recipe.py` | Versioned portable project recipes. |
@@ -62,4 +63,6 @@ Compositing, export, direction layout, preview settings, sampling, recipes, vali
 framing, and the preview scheduler have **Blender-free** tests (`tests/`). Sampling tests
 use doubles; they do not validate Blender's actual mesh deformation, materials, or camera
 output. Changes to `render_sprites.py` need a manual check against a real model. Note the
-Blender version and model in your PR. Run the suite with `pytest -q`.
+Blender version and model in your PR. Run the suite with `python -m pytest -q` from the
+checkout you are testing: with an editable install in another checkout, a bare `pytest`
+imports that one.

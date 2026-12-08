@@ -8,9 +8,9 @@
   change sheet order. See [Orientation](orientation.md).
 - **Character drifts or looks too small:** motion that translates through space contributes
   to the whole-clip bounds. Prefer an in-place animation if your game moves the actor, or
-  enable **Remove root motion** (Layout & timing) to re-center each frame at render time.
-  For matching clips across sheets, use Fixed world scale and the same world-unit origin
-  plus output offsets (+X right, +Y down in the cell) rather than Fit-this-clip.
+  enable **Remove root motion** (Layout & timing) so the camera follows the root's travel.
+  For matching clips across sheets, render one, press **Lock framing** (Camera), and render
+  the others; keep the same output offsets (+X right, +Y down in the cell).
 - **Weapons, feet, or wide poses are clipped:** Fit mode already fills the cell with a thin
   anti-alias margin. Raise Camera → Fit multiplier for more breathing room, or raise Fixed
   world scale; larger values make the model smaller. Check all directions and extreme poses.

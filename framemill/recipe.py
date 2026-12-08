@@ -168,14 +168,55 @@ def animation_metadata(
     replacement_used: bool = False,
     replacement_name: str | None = None,
     pivot: dict | None = None,
+    render_report: dict | None = None,
 ) -> dict:
     """Neutral sidecar: layout, sample times, playback vs source timing, pivot.
 
     Paths are names only; never absolute local source locations.
+
+    ``render_report`` is what the renderer reported for this sheet. With it the
+    sidecar also records the framing actually used (``render``) and the times
+    actually sampled; without it those are left to what the settings imply.
     """
     start, end = resolved_anim_range(settings, source_start, source_end)
-    samples = settings.sample_times(start, end) if start is not None and end is not None else []
+    report = render_report if isinstance(render_report, dict) else None
+    if report is not None and start is None and end is None:
+        start, end = report.get("source_start"), report.get("source_end")
+    end_is_unique = None if report is None else report.get("loop_end") == "unique"
+    samples = (settings.sample_times(start, end, end_is_unique)
+               if start is not None and end is not None else [])
+    if report is not None and isinstance(report.get("sample_times"), list):
+        samples = list(report["sample_times"])
     sw, sh = settings.sheet_size()
+    payload = _metadata_payload(settings, clip_name, source_fps, playback_fps,
+                                replacement_used, replacement_name, pivot,
+                                start, end, samples, sw, sh)
+    if report is not None:
+        payload["timing"]["loop_end"] = report.get("loop_end")
+        payload["render"] = {
+            "stride_px": report.get("stride_px"),
+            "ortho_scale": report.get("ortho_scale"),
+            "framing_origin": report.get("origin"),
+            "feet_z": report.get("feet_z"),
+            "root_travel": report.get("root_travel"),
+            "travel_xy": report.get("travel_xy"),
+            "root_reference": report.get("reference"),
+            "root_motion_removed": report.get("root_motion_removed"),
+        }
+    return payload
+
+
+def framing_from_metadata(payload: dict) -> dict:
+    """The framing a sidecar recorded, in the shape ``with_locked_framing`` takes."""
+    render = payload.get("render") if isinstance(payload, dict) else None
+    if not isinstance(render, dict) or render.get("ortho_scale") is None \
+            or render.get("framing_origin") is None:
+        raise ValueError("That sidecar does not record the framing of its render.")
+    return {"ortho_scale": render["ortho_scale"], "origin": render["framing_origin"]}
+
+
+def _metadata_payload(settings, clip_name, source_fps, playback_fps, replacement_used,
+                      replacement_name, pivot, start, end, samples, sw, sh) -> dict:
     return {
         "version": METADATA_VERSION,
         "clip": Path(clip_name).stem if clip_name else None,
@@ -239,6 +280,20 @@ def animation_metadata(
             "name": Path(replacement_name).name if replacement_name else None,
         },
     }
+
+
+def framing_summary(report: dict) -> str:
+    """One line on the framing a render used, for the CLI and the app."""
+    try:
+        origin = ", ".join(f"{float(v):.4g}" for v in report["origin"])
+        text = (f"Framing: scale {float(report['ortho_scale']):.4g}, origin ({origin}), "
+                f"floor {float(report['feet_z']):.4g}")
+        stride = float(report.get("stride_px") or 0.0)
+    except (KeyError, TypeError, ValueError):
+        return "Framing: not reported"
+    if stride > 0.005:
+        text += f", stride {stride:.2f} px per cycle"
+    return text
 
 
 def sidecar_path(image_path: Path) -> Path:
